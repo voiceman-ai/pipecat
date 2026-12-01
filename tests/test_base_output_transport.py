@@ -1157,3 +1157,110 @@ class TestBaseOutputTransportVolume(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self._written(transport), [32767])
         finally:
             await transport.cancel(CancelFrame())
+
+
+async def _make_quick_stop_transport(stop_secs: float) -> BaseOutputTransport:
+    params = TransportParams(audio_out_enabled=True, bot_vad_stop_secs=stop_secs)
+    transport = BaseOutputTransport(params)
+    transport.push_frame = AsyncMock()
+    transport.write_audio_frame = AsyncMock(return_value=True)
+    await transport.setup(
+        FrameProcessorSetup(
+            clock=SystemClock(),
+            task_manager=TaskManager(),
+            pipeline_worker=SimpleNamespace(app_resources=None),  # type: ignore[arg-type]
+        )
+    )
+    start_frame = StartFrame(audio_out_sample_rate=16000)
+    await transport.process_frame(start_frame, FrameDirection.DOWNSTREAM)
+    await transport.set_transport_ready(start_frame)
+    return transport
+
+
+def _stops(transport) -> int:
+    """Stops reported upstream (each stop also goes downstream)."""
+    return sum(
+        1
+        for call in transport.push_frame.call_args_list
+        if isinstance(call.args[0], BotStoppedSpeakingFrame)
+        and len(call.args) > 1
+        and call.args[1] == FrameDirection.UPSTREAM
+    )
+
+
+async def _speak(transport, sender, ctx: str):
+    chunk = TTSAudioRawFrame(
+        audio=b"\x01\x02" * sender.audio_chunk_size, sample_rate=sender.sample_rate, num_channels=1, context_id=ctx
+    )
+    await transport.process_frame(chunk, FrameDirection.DOWNSTREAM)
+
+
+class TestBotStoppedSpeakingInATtsStall(unittest.IsolatedAsyncioTestCase):
+    """A TTS that pauses inside a line it is still speaking is not a stop.
+
+    wf353 run 19519713: «מעולה, קבעתי לכם מחר ב-19:00.» played, the vendor
+    went quiet for over three seconds before the question, the idle fallback
+    reported the bot stopped, and the caller's «מעולה» in that silence opened
+    a turn that cancelled «יש עוד משהו שאוכל לעזור לכם בו?» before it was made.
+    """
+
+    async def test_a_pause_inside_an_open_context_is_not_a_stop(self):
+        transport = await _make_quick_stop_transport(0.2)
+        try:
+            sender = transport._media_senders[None]
+            await transport.process_frame(TTSStartedFrame(context_id="c1"), FrameDirection.DOWNSTREAM)
+            await _speak(transport, sender, "c1")
+            await asyncio.sleep(0.8)  # four idle timeouts, no audio
+            self.assertTrue(sender._bot_speaking)
+            self.assertEqual(_stops(transport), 0)
+            await _speak(transport, sender, "c1")
+            await transport.process_frame(TTSStoppedFrame(context_id="c1"), FrameDirection.DOWNSTREAM)
+            await asyncio.sleep(0.3)
+            self.assertFalse(sender._bot_speaking)
+            self.assertEqual(_stops(transport), 1)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_audio_without_an_open_context_still_stops_on_the_timeout(self):
+        transport = await _make_quick_stop_transport(0.2)
+        try:
+            sender = transport._media_senders[None]
+            await _speak(transport, sender, "c1")
+            await asyncio.sleep(0.6)
+            self.assertFalse(sender._bot_speaking)
+            self.assertEqual(_stops(transport), 1)
+        finally:
+            await transport.cancel(CancelFrame())
+
+    async def test_a_stalled_context_stops_after_the_cap(self):
+        from pipecat.transports import base_output
+
+        transport = await _make_quick_stop_transport(0.2)
+        old = base_output.BOT_TTS_STALL_MAX_SECS
+        base_output.BOT_TTS_STALL_MAX_SECS = 0.5
+        try:
+            sender = transport._media_senders[None]
+            await transport.process_frame(TTSStartedFrame(context_id="c1"), FrameDirection.DOWNSTREAM)
+            await _speak(transport, sender, "c1")
+            await asyncio.sleep(0.3)
+            self.assertTrue(sender._bot_speaking)
+            await asyncio.sleep(0.8)
+            self.assertFalse(sender._bot_speaking)
+            self.assertEqual(_stops(transport), 1)
+        finally:
+            base_output.BOT_TTS_STALL_MAX_SECS = old
+            await transport.cancel(CancelFrame())
+
+    async def test_an_interruption_closes_the_context(self):
+        transport = await _make_quick_stop_transport(0.2)
+        try:
+            sender = transport._media_senders[None]
+            await transport.process_frame(TTSStartedFrame(context_id="c1"), FrameDirection.DOWNSTREAM)
+            await _speak(transport, sender, "c1")
+            await asyncio.sleep(0.1)
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            self.assertFalse(sender._tts_open)
+            await asyncio.sleep(0.6)
+            self.assertFalse(sender._bot_speaking)
+        finally:
+            await transport.cancel(CancelFrame())

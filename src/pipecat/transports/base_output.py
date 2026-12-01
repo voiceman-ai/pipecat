@@ -49,6 +49,7 @@ from pipecat.frames.frames import (
     StartFrame,
     SystemFrame,
     TTSAudioRawFrame,
+    TTSStartedFrame,
     TTSStoppedFrame,
     VolumeFrame,
     VolumeGainFrame,
@@ -61,6 +62,9 @@ from pipecat.utils.frame_queue import FramePriorityQueue, FrameQueue
 from pipecat.utils.time import nanoseconds_to_seconds
 
 BOT_VAD_STOP_SECS = 0.35
+# The longest a TTS context that has started speaking may go without audio
+# before the idle fallback reports the bot stopped (see MediaSender._mid_tts_stall).
+BOT_TTS_STALL_MAX_SECS = 8.0
 
 
 class BaseOutputTransport(FrameProcessor):
@@ -553,6 +557,9 @@ class BaseOutputTransport(FrameProcessor):
             self._bot_speaking_frame_period = 0.2
             # Last time the bot actually spoke.
             self._bot_speech_last_time = 0
+            # A TTS context has started (TTSStartedFrame) and not stopped yet:
+            # its line may have more audio coming (see _mid_tts_stall).
+            self._tts_open = False
 
             self._audio_task: asyncio.Task | None = None
             self._video_task: asyncio.Task | None = None
@@ -719,6 +726,7 @@ class BaseOutputTransport(FrameProcessor):
             # the background audio (made worse by telephony serializers that
             # clear the playout buffer on interruptions).
             self._audio_queue.reset()
+            self._tts_open = False
             # The same goes for the audio still waiting to fill a chunk.
             self._audio_runs = deque((audio, flag) for audio, flag in self._audio_runs if flag)
 
@@ -949,6 +957,7 @@ class BaseOutputTransport(FrameProcessor):
 
             self._bot_speaking = False
             self._tts_audio_received = False
+            self._tts_open = False
 
             # Any remaining leftover here (e.g. from an interruption) is
             # discarded rather than flushed, since it's no longer wanted. The
@@ -1019,7 +1028,11 @@ class BaseOutputTransport(FrameProcessor):
                 await self._transport.send_message(frame)
             elif isinstance(frame, OutputDTMFFrame):
                 await self._transport.write_dtmf(frame)
+            elif isinstance(frame, TTSStartedFrame):
+                self._tts_open = True
+                await self._transport.write_transport_frame(frame)
             elif isinstance(frame, TTSStoppedFrame):
+                self._tts_open = False
                 # We will only trigger bot stopped speaking based on the TTSStoppedFrame,
                 # if we have received audio from TTS
                 if self._tts_audio_received:
@@ -1049,6 +1062,27 @@ class BaseOutputTransport(FrameProcessor):
             if volume != 1.0 and isinstance(frame, OutputAudioRawFrame):
                 frame.audio = scale_audio(frame.audio, volume)
 
+        def _mid_tts_stall(self) -> bool:
+            """The TTS has gone quiet in the middle of a line it is still speaking.
+
+            A context that started and played audio stays open until its
+            TTSStoppedFrame. When the vendor pauses inside it (a slow second
+            sentence, a reconnect, a 429 retry), the idle fallback below used to
+            report the bot stopped after ``bot_vad_stop_secs``. The caller's
+            one-word backchannel in that silence («מעולה») then opened a turn,
+            and the interruption cancelled the rest of the line before it was
+            generated: wf353 run 19519713 lost «יש עוד משהו שאוכל לעזור לכם בו?»
+            behind «מעולה, קבעתי לכם מחר ב-19:00.». While this holds, the bot is
+            still speaking. A context with no audio for BOT_TTS_STALL_MAX_SECS
+            counts as stopped, so a hung vendor never keeps the bot speaking.
+            """
+            return (
+                self._tts_open
+                and self._tts_audio_received
+                and self._bot_speaking
+                and time.time() - self._bot_speech_last_time < BOT_TTS_STALL_MAX_SECS
+            )
+
         def _next_frame(self) -> AsyncGenerator[Frame, None]:
             """Generate the next frame for audio processing.
 
@@ -1068,6 +1102,8 @@ class BaseOutputTransport(FrameProcessor):
                         self._audio_queue.task_done()
                     except TimeoutError:
                         # Fallback: notify the bot stopped speaking upstream if necessary based on timeout.
+                        if self._mid_tts_stall():
+                            continue
                         await self._bot_stopped_speaking()
 
             async def with_mixer(vad_stop_secs: float) -> AsyncGenerator[Frame, None]:
@@ -1089,7 +1125,7 @@ class BaseOutputTransport(FrameProcessor):
                     except asyncio.QueueEmpty:
                         # Fallback: notify the bot stopped speaking upstream if necessary based on timeout.
                         diff_time = time.time() - last_frame_time
-                        if diff_time > vad_stop_secs:
+                        if diff_time > vad_stop_secs and not self._mid_tts_stall():
                             await self._bot_stopped_speaking()
                         # Generate an audio frame with only the mixer's part.
                         frame = OutputAudioRawFrame(
