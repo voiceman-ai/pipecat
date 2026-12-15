@@ -55,6 +55,7 @@ class TestInterruptionCancelsOverASnapshot(unittest.IsolatedAsyncioTestCase):
                 self.arguments = {}
                 self.context = None
                 self.registry_item = llm._functions["lookup"]
+                self.result_delivered = False
 
         loop = asyncio.get_running_loop()
         first = loop.create_future()
