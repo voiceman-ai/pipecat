@@ -221,12 +221,20 @@ class FastAPIWebsocketClient:
         """Log the outcome of the WebSocket close task.
 
         Runs whether the close completed within ``ws_close_timeout`` or
-        afterwards, so an error raised by a slow close is still surfaced.
+        afterwards, so an error raised by a slow close is still surfaced. A
+        ``WebSocketDisconnect`` means the peer had already gone (the ASGI server
+        raised an ``OSError`` on the close send), so it is expected and logged at
+        DEBUG.
         """
         try:
             task.result()
         except asyncio.CancelledError:
             pass
+        except WebSocketDisconnect as e:
+            logger.debug(
+                f"{self} peer already disconnected while closing the websocket: "
+                f"{e.__class__.__name__} (code={e.code})"
+            )
         except Exception as e:
             # The peer closing first is the ORDINARY end of a call, not a
             # fault: we were closing anyway, so nothing is lost and nothing is
@@ -236,20 +244,19 @@ class FastAPIWebsocketClient:
             #
             # Scoped by exception TYPE as well as text — 178's variant carries
             # no message at all, so a text-only match would miss it.
-            benign = isinstance(e, WebSocketDisconnect) or (
-                isinstance(e, RuntimeError)
-                and (
-                    not str(e)
-                    or "close message has been sent" in str(e)
-                    or "websocket.close" in str(e)
-                )
+            benign = isinstance(e, RuntimeError) and (
+                not str(e)
+                or "close message has been sent" in str(e)
+                or "websocket.close" in str(e)
             )
             if benign:
                 logger.debug(
                     f"{self} websocket already closed by the peer while closing: {e}"
                 )
             else:
-                logger.error(f"{self} exception while closing the websocket: {e}")
+                logger.error(
+                    f"{self} exception while closing the websocket: {e.__class__.__name__} ({e})"
+                )
 
     async def trigger_client_disconnected(self):
         """Trigger the client disconnected callback."""
@@ -480,7 +487,8 @@ class FastAPIWebsocketOutputTransport(BaseOutputTransport):
         """
         await super().setup(setup)
 
-        self._send_interval = (self.audio_chunk_size / self.sample_rate) / 2
+        bytes_per_second = self.sample_rate * self._params.audio_out_channels * 2
+        self._send_interval = self.audio_chunk_size / bytes_per_second
 
         await self._client.setup(setup)
 

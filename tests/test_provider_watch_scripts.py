@@ -247,6 +247,46 @@ class TestDigest:
         )
         assert text.rstrip().endswith("#the-weekly-loop).")
 
+    def test_render_issue_lists_only_high_priority_titles(self, reports_dir):
+        reports = digest.load_reports(reports_dir, "2026-08-20")
+        text = digest.render_issue(
+            reports,
+            date="2026-08-20",
+            highlights="- Big week for LLMs",
+            repo_url="https://x/y",
+            digest_url="https://x/y/blob/main/digests/2026-08-20.md",
+        )
+
+        assert text.startswith("# Provider watch — 2026-08-20\n\n- Big week for LLMs")
+        sections = [line for line in text.splitlines() if line.startswith("## ")]
+        assert sections == [
+            "## PRs to review",
+            "## Branches not opened as PRs (dry run)",
+            "## Changes to consider",
+            "## Did not complete",
+            "## Nothing new",
+        ]
+        consider = text.split("## Changes to consider")[1].split("## Did not complete")[0]
+        assert "emotion controls unreachable\n" in consider
+        assert "needs a call" not in consider
+        assert "sonic-4 preview" not in consider
+        assert (
+            "The [full digest](https://x/y/blob/main/digests/2026-08-20.md) lists every change "
+            "to consider with its notes, including 1 low." in consider
+        )
+        assert text.rstrip().endswith("#the-weekly-loop).")
+
+    def test_highlights_of_a_rendered_digest(self, reports_dir):
+        reports = digest.load_reports(reports_dir, "2026-08-20")
+        highlights = "- Big week for LLMs\n- **Two** services broke"
+        rendered = digest.render(
+            reports, date="2026-08-20", highlights=highlights, repo_url="https://x/y"
+        )
+        plain = digest.render(reports, date="2026-08-20", highlights=None, repo_url="https://x/y")
+
+        assert digest.highlights_of(rendered) == highlights
+        assert digest.highlights_of(plain) is None
+
     def test_cli_writes_file(self, reports_dir):
         out = reports_dir / "digests" / "2026-08-20.md"
         subprocess.run(
@@ -371,8 +411,12 @@ class TestPublish:
     """publish.py against a fake git/gh so nothing leaves the machine."""
 
     class FakeShell:
-        def __init__(self, open_prs=None, branches=None, commits=None, label_prs=None):
+        def __init__(
+            self, open_prs=None, branches=None, commits=None, label_prs=None, push_failures=0
+        ):
             self.calls = []
+            # How many `git push` calls lose to another group's push before one lands.
+            self.push_failures = push_failures
             self.open_prs = open_prs or {}
             self.branches = set(branches or [])
             self.commits = commits or {}  # branch -> [(subject, body), ...]
@@ -383,6 +427,9 @@ class TestPublish:
 
         def run(self, *args, cwd=None, check=True):
             self.calls.append(args)
+            if args[:2] == ("git", "push") and self.push_failures:
+                self.push_failures -= 1
+                raise RuntimeError("git push: ! [rejected] main -> main (fetch first)")
             if args[:3] == ("gh", "pr", "list") and "--label" in args:
                 return json.dumps(self.label_prs)
             if args[:3] == ("gh", "pr", "list"):
@@ -661,6 +708,20 @@ class TestPublish:
         after = len([c for c in sh.calls if c[:3] == ("gh", "pr", "create")])
         assert before == 3 and after == 3
 
+    def test_push_reports_retries_until_the_push_lands(self, reports_dir):
+        tmp_path, publish = reports_dir
+        sh = self.FakeShell(push_failures=2)
+        assert publish.push_reports(sh, tmp_path, "2026-08-20")
+        pushes_and_pulls = [c[:2] for c in sh.calls if c[:2] in (("git", "push"), ("git", "pull"))]
+        assert pushes_and_pulls == [("git", "push"), ("git", "pull")] * 2 + [("git", "push")]
+
+    def test_push_reports_gives_up_after_push_attempts(self, reports_dir):
+        tmp_path, publish = reports_dir
+        sh = self.FakeShell(push_failures=publish.PUSH_ATTEMPTS)
+        with pytest.raises(RuntimeError):
+            publish.push_reports(sh, tmp_path, "2026-08-20")
+        assert sh.calls.count(("git", "push")) == publish.PUSH_ATTEMPTS
+
     def test_ensure_digest_keeps_the_rendered_digest(self, reports_dir):
         tmp_path, publish = reports_dir
         digest_file = tmp_path / "digests" / "2026-08-20.md"
@@ -677,6 +738,19 @@ class TestPublish:
         text = out.read_text(encoding="utf-8")
         assert out == tmp_path / "digests" / "2026-08-20.md"
         assert "3 units researched" in text and "fireworks/llm" in text
+
+    def test_issue_body_keeps_the_digest_highlights_and_links_it(self, reports_dir):
+        tmp_path, publish = reports_dir
+        digest_file = tmp_path / "digests" / "2026-08-20.md"
+        digest_file.parent.mkdir(parents=True)
+        digest_file.write_text(
+            "# Provider watch — 2026-08-20\n\n- authored highlight\n\n**3 units researched** — …\n",
+            encoding="utf-8",
+        )
+        body = publish.issue_body(tmp_path, "2026-08-20", "o/r", digest_file)
+
+        assert body.startswith("# Provider watch — 2026-08-20\n\n- authored highlight\n")
+        assert "3 units researched" in body and "fireworks/llm" in body
 
     def test_worth_an_issue(self, reports_dir, tmp_path):
         _, publish = reports_dir
