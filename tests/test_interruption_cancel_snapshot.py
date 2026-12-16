@@ -48,18 +48,24 @@ class TestInterruptionCancelsOverASnapshot(unittest.IsolatedAsyncioTestCase):
         llm = MockLLMService()
         llm.register_function("lookup", _noop)
 
-        class _Item:
-            def __init__(self, name, tool_call_id):
-                self.function_name = name
-                self.tool_call_id = tool_call_id
-                self.arguments = {}
-                self.context = None
-                self.registry_item = llm._functions["lookup"]
+        from pipecat.services.llm_service import FunctionCallRunnerItem
+
+        def _make_item(name, tool_call_id):
+            return FunctionCallRunnerItem(
+                registry_item=llm._functions["lookup"],
+                function_name=name,
+                tool_call_id=tool_call_id,
+                arguments={},
+                context=None,
+            )
 
         loop = asyncio.get_running_loop()
         first = loop.create_future()
         second = loop.create_future()
-        llm._function_call_tasks = {first: _Item("lookup", "t1"), second: _Item("lookup", "t2")}
+        llm._function_call_tasks = {
+            first: _make_item("lookup", "t1"),
+            second: _make_item("lookup", "t2"),
+        }
 
         async def _cancel_task(task, timeout=None):
             # Another call finished meanwhile and removed itself.
@@ -73,7 +79,7 @@ class TestInterruptionCancelsOverASnapshot(unittest.IsolatedAsyncioTestCase):
         llm.broadcast_frame = _broadcast
         llm._function_call_task_finished = lambda task: llm._function_call_tasks.pop(task, None)
         await llm._cancel_function_call("lookup")
-        await llm._cancel_function_calls_by_tool_call_id("t2")
+        await llm.cancel_function_call("t2")
 
 
 if __name__ == "__main__":

@@ -1078,6 +1078,11 @@ class BaseOpenAILLMService(LLMService[OpenAILLMAdapter]):
         # Cumulative MetaAsideGate activity, same rationale.
         self._aside_suppressed_chars_total = 0
 
+    async def cleanup(self):
+        """Release service resources and close the OpenAI-compatible client."""
+        await super().cleanup()
+        await self._client.close()
+
     def create_client(
         self,
         api_key=None,
