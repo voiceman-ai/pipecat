@@ -64,17 +64,17 @@ class AsteriskFrameSerializer(FrameSerializer):
     async def setup(self, frame: StartFrame) -> None:
         self._sample_rate = self._params.sample_rate or frame.audio_in_sample_rate
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         if not self._hangup_attempted and isinstance(frame, (EndFrame, CancelFrame)):
             self._hangup_attempted = True
             await self._hangup_strategy.execute_hangup(self._call_context())
-            return None
+            return []
         if isinstance(frame, InterruptionFrame):
-            return json.dumps({"event": "clear"})
-        return None
+            return [json.dumps({"event": "clear"})]
+        return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
-        return None
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
+        return []
 
     async def execute_transfer(self) -> bool:
         return await self._transfer_strategy.execute_transfer(self._call_context())

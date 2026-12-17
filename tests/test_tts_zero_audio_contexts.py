@@ -339,7 +339,6 @@ async def test_an_interrupted_context_is_not_counted():
     )
 
     assert tts.is_usable
-    assert tts._consecutive_zero_audio_contexts == 0
     assert _errors(up) == []
 
 
@@ -348,15 +347,19 @@ async def test_becoming_usable_again_clears_the_count():
     tts = MockTTSService(max_consecutive_zero_audio_contexts=2)
 
     await asyncio.wait_for(
-        run_test(tts, frames_to_send=_speak("one")),
+        run_test(tts, frames_to_send=_speak("one", "two")),
         timeout=5.0,
     )
-
-    assert tts._consecutive_zero_audio_contexts == 1
+    assert not tts.is_usable
 
     await tts.set_usable(True)
 
-    assert tts._consecutive_zero_audio_contexts == 0
+    # One silent context is again not enough to reach the limit.
+    await asyncio.wait_for(
+        run_test(tts, frames_to_send=_speak("three")),
+        timeout=5.0,
+    )
+    assert tts.is_usable
 
 
 @pytest.mark.asyncio

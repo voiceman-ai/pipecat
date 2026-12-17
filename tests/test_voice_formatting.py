@@ -478,9 +478,6 @@ class TestExpandPercentages(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_percentages()("0.25%", "*"), "zero point two five percent")
 
     async def test_deprecated_direct_call_keeps_default_output(self):
-        from pipecat.utils import deprecation
-
-        deprecation._warned_sites.clear()
         with self.assertWarnsRegex(DeprecationWarning, r"Use `expand_percentages\(\)` instead"):
             result = await expand_percentages("Up 1.0% and 1.10%", "*")
         self.assertEqual(result, "Up one percent and one point one percent")
@@ -797,6 +794,20 @@ class TestExpandUnitsUnambiguous(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await expand_units("1 hr", "*"), "1 hour")
         self.assertEqual(await expand_units("5 Mins", "*"), "5 minutes")
         self.assertEqual(await expand_units("2.5 hrs", "*"), "2.5 hours")
+
+    async def test_all_caps_time_abbreviations_left_as_acronyms(self):
+        for text in (
+            "Please see the Q3 HR report.",
+            "Call our 24/7 HR helpline.",
+            "Read the 2024 SEC filing.",
+            "the 2025 MIN number",
+            "Open 24 HRS",
+            "Wait 10 MINS",
+            "5 SECS",
+            "30 SEC/MIN",
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(await expand_units(text, "*"), text)
 
 
 class TestEmailToSpeech(unittest.IsolatedAsyncioTestCase):

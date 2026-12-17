@@ -49,9 +49,9 @@ def _configs(mock: AsyncMock) -> list:
 
 
 def test_default_thinking_per_model_family():
-    """Gemini 2.5 Flash gets budget 0, Gemini 3 Flash gets level minimal."""
+    """Gemini 2.5 Flash-Lite gets budget 0; rerouted 2.5 Flash and Gemini 3 Flash get level minimal."""
     for model, expected in [
-        ("gemini-2.5-flash", {"thinking_budget": 0}),
+        ("gemini-2.5-flash", {"thinking_level": "minimal"}),
         ("gemini-2.5-flash-lite", {"thinking_budget": 0}),
         ("gemini-3.5-flash", {"thinking_level": "minimal"}),
         ("gemini-3.1-flash-lite", {"thinking_level": "minimal"}),

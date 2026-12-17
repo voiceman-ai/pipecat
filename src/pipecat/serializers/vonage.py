@@ -14,13 +14,13 @@ from pydantic import model_validator
 
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
-    AudioRawFrame,
     CancelFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -78,7 +78,7 @@ class VonageFrameSerializer(FrameSerializer):
                     "`VonageFrameSerializer.InputParams.vonage_sample_rate` is deprecated since "
                     "1.16.0 and will be removed in 2.0.0. Use `audio_in_sample_rate` and "
                     "`audio_out_sample_rate` instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
                 data.setdefault("audio_in_sample_rate", data["vonage_sample_rate"])
                 data.setdefault("audio_out_sample_rate", data["vonage_sample_rate"])
@@ -87,13 +87,13 @@ class VonageFrameSerializer(FrameSerializer):
                     "`VonageFrameSerializer.InputParams.sample_rate` is deprecated since 1.16.0 "
                     "and will be removed in 2.0.0. Use `PipelineParams.audio_in_sample_rate` "
                     "instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
             return data
 
     def __init__(
         self,
-        call_uuid: str,
+        call_uuid: "str | InputParams | None" = None,
         application_id: str | None = None,
         private_key: str | None = None,
         params: InputParams | None = None,
@@ -101,11 +101,14 @@ class VonageFrameSerializer(FrameSerializer):
         """Initialize the VonageFrameSerializer.
 
         Args:
-            call_uuid: The Vonage Call UUID.
+            call_uuid: The Vonage Call UUID (or InputParams when called with a single params arg).
             application_id: Vonage application ID (required for call control).
             private_key: Private key for JWT generation (required for call control).
             params: Configuration parameters.
         """
+        if isinstance(call_uuid, VonageFrameSerializer.InputParams):
+            params = call_uuid
+            call_uuid = None
         params = params or VonageFrameSerializer.InputParams()
         super().__init__(params)
         self._params: VonageFrameSerializer.InputParams = params
@@ -116,7 +119,7 @@ class VonageFrameSerializer(FrameSerializer):
 
         self._hangup_attempted = False
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serializes a Pipecat frame to Vonage WebSocket format.
 
         Handles conversion of various frame types to Vonage WebSocket messages.
@@ -125,7 +128,7 @@ class VonageFrameSerializer(FrameSerializer):
             frame: The Pipecat frame to serialize.
 
         Returns:
-            Serialized data as string (JSON commands) or bytes (audio), or None if the frame isn't handled.
+            JSON commands as strings or audio as bytes, or an empty list if the frame isn't handled.
         """
         if (
             self._params.auto_hang_up
@@ -134,28 +137,28 @@ class VonageFrameSerializer(FrameSerializer):
         ):
             self._hangup_attempted = True
             await self._hang_up_call()
-            return None
+            return []
         elif isinstance(frame, InterruptionFrame):
             await self._reset_audio_out()
             # Clear the audio buffer to stop playback immediately
             answer = {"action": "clear"}
-            return json.dumps(answer)
-        elif isinstance(frame, AudioRawFrame):
+            return [json.dumps(answer)]
+        elif isinstance(frame, OutputAudioRawFrame):
             data = await self._resample_audio_out(frame)
             if not data:
-                return None
+                return []
 
             # Vonage expects raw binary PCM data (not base64 encoded)
-            return data
+            return [data]
         elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             if self.should_ignore_frame(frame):
-                return None
+                return []
             # Allow sending custom JSON commands (e.g., notify)
-            return json.dumps(frame.message)
+            return [json.dumps(frame.message)]
 
-        return None
+        return []
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserializes Vonage WebSocket data to Pipecat frames.
 
         Handles conversion of Vonage events to appropriate Pipecat frames.
@@ -166,20 +169,22 @@ class VonageFrameSerializer(FrameSerializer):
             data: The raw WebSocket data from Vonage.
 
         Returns:
-            A Pipecat frame corresponding to the Vonage event, or None if unhandled.
+            The Pipecat frame for the Vonage event, or an empty list if unhandled.
         """
         # Check if this is binary audio data
         if isinstance(data, bytes):
             # Binary message = audio data (16-bit linear PCM)
             audio = await self._resample_audio_in(data)
             if not audio:
-                return None
+                return []
 
-            return InputAudioRawFrame(
-                audio=audio,
-                num_channels=1,  # Vonage uses mono audio
-                sample_rate=self._sample_rate,
-            )
+            return [
+                InputAudioRawFrame(
+                    audio=audio,
+                    num_channels=1,  # Vonage uses mono audio
+                    sample_rate=self._sample_rate,
+                )
+            ]
         else:
             # Text message = JSON event
             try:
@@ -191,35 +196,35 @@ class VonageFrameSerializer(FrameSerializer):
                     logger.debug(
                         f"Vonage WebSocket connected: content-type={message.get('content-type')}"
                     )
-                    return None
+                    return []
                 elif event == "websocket:cleared":
                     logger.debug("Vonage audio buffer cleared")
-                    return None
+                    return []
                 elif event == "websocket:notify":
                     logger.debug(f"Vonage notify event: {message.get('payload')}")
-                    return None
+                    return []
                 elif event == "websocket:dtmf":
                     # Handle DTMF input
                     # Vonage may send digit in different formats, try both
                     digit = message.get("digit") or message.get("dtmf", {}).get("digit")
                     if digit is None:
                         logger.warning(f"DTMF event received but no digit found: {message}")
-                        return None
+                        return []
 
                     digit = str(digit)
                     logger.debug(f"Received DTMF digit: {digit}")
                     try:
-                        return InputDTMFFrame(KeypadEntry(digit))
+                        return [InputDTMFFrame(KeypadEntry(digit))]
                     except ValueError:
                         logger.warning(f"Invalid DTMF digit received: {digit}")
-                        return None
+                        return []
                 else:
                     logger.debug(f"Vonage event: {event}")
-                    return None
+                    return []
 
             except json.JSONDecodeError:
                 logger.warning(f"Failed to parse JSON message from Vonage: {data}")
-                return None
+                return []
 
     async def _hang_up_call(self):
         """Hang up the Vonage call using Vonage's REST API."""
