@@ -16,13 +16,13 @@ from pydantic import model_validator
 from pipecat.audio import g711
 from pipecat.audio.dtmf.types import KeypadEntry
 from pipecat.frames.frames import (
-    AudioRawFrame,
     CancelFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
     InputDTMFFrame,
     InterruptionFrame,
+    OutputAudioRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
 )
@@ -111,7 +111,7 @@ class TwilioFrameSerializer(FrameSerializer):
                     "`TwilioFrameSerializer.InputParams.twilio_sample_rate` is deprecated since "
                     "1.16.0 and will be removed in 2.0.0. Use `audio_in_sample_rate` and "
                     "`audio_out_sample_rate` instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
                 data.setdefault("audio_in_sample_rate", data["twilio_sample_rate"])
                 data.setdefault("audio_out_sample_rate", data["twilio_sample_rate"])
@@ -120,7 +120,7 @@ class TwilioFrameSerializer(FrameSerializer):
                     "`TwilioFrameSerializer.InputParams.sample_rate` is deprecated since 1.16.0 "
                     "and will be removed in 2.0.0. Use `PipelineParams.audio_in_sample_rate` "
                     "instead.",
-                    stacklevel=4,
+                    stacklevel=3,
                 )
             return data
 
@@ -223,7 +223,7 @@ class TwilioFrameSerializer(FrameSerializer):
         self._hangup_attempted = False
         self._transfer_attempted = False
 
-    async def serialize(self, frame: Frame) -> str | bytes | None:
+    async def serialize(self, frame: Frame) -> list[str | bytes]:
         """Serializes a Pipecat frame to Twilio WebSocket format.
 
         Handles conversion of various frame types to Twilio WebSocket messages.
@@ -233,7 +233,7 @@ class TwilioFrameSerializer(FrameSerializer):
             frame: The Pipecat frame to serialize.
 
         Returns:
-            Serialized data as string or bytes, or None if the frame isn't handled.
+            The payloads to send, or an empty list if the frame isn't handled.
         """
         frame_reason = None
         if isinstance(frame, (EndFrame, CancelFrame)):
@@ -256,6 +256,7 @@ class TwilioFrameSerializer(FrameSerializer):
                         logger.error(f"Transfer strategy failed for call {self._call_sid}")
                 else:
                     logger.warning(f"No transfer strategy configured for call {self._call_sid}")
+                return []
             elif self._params.auto_hang_up and not self._hangup_attempted:
                 self._hangup_attempted = True
                 if self._hangup_strategy:
@@ -270,16 +271,16 @@ class TwilioFrameSerializer(FrameSerializer):
                     if not success:
                         logger.error(f"Hangup strategy failed for call {self._call_sid}")
                 else:
-                    logger.warning(f"No hangup strategy configured for call {self._call_sid}")
-                return None
+                    await self._hang_up_call()
+                return []
         elif isinstance(frame, InterruptionFrame):
             await self._reset_audio_out()
             answer = {"event": "clear", "streamSid": self._stream_sid}
-            return json.dumps(answer)
-        elif isinstance(frame, AudioRawFrame):
+            return [json.dumps(answer)]
+        elif isinstance(frame, OutputAudioRawFrame):
             data = await self._resample_audio_out(frame)
             if not data:
-                return None
+                return []
 
             payload = base64.b64encode(g711.pcm_to_ulaw(data)).decode("utf-8")
             answer = {
@@ -288,14 +289,13 @@ class TwilioFrameSerializer(FrameSerializer):
                 "media": {"payload": payload},
             }
 
-            return json.dumps(answer)
+            return [json.dumps(answer)]
         elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             if self.should_ignore_frame(frame):
-                return None
-            return json.dumps(frame.message)
+                return []
+            return [json.dumps(frame.message)]
 
-        # Return None for unhandled frames
-        return None
+        return []
 
     async def _hang_up_call(self):
         """Hang up the Twilio call using Twilio's REST API."""
@@ -363,7 +363,7 @@ class TwilioFrameSerializer(FrameSerializer):
         except Exception as e:
             logger.error(f"Failed to hang up Twilio call: {e}")
 
-    async def deserialize(self, data: str | bytes) -> Frame | None:
+    async def deserialize(self, data: str | bytes) -> list[Frame]:
         """Deserializes Twilio WebSocket data to Pipecat frames.
 
         Handles conversion of Twilio media events to appropriate Pipecat frames.
@@ -372,32 +372,32 @@ class TwilioFrameSerializer(FrameSerializer):
             data: The raw WebSocket data from Twilio.
 
         Returns:
-            A Pipecat frame corresponding to the Twilio event, or None if unhandled.
+            The Pipecat frame for the Twilio event, or an empty list if unhandled.
         """
         try:
             message = json.loads(data)
         except json.JSONDecodeError:
             logger.warning(f"Failed to parse JSON message: {data}")
-            return None
+            return []
 
         if message.get("event") == "media":
             payload_base64 = message.get("media", {}).get("payload")
             if not payload_base64:
-                return None
+                return []
             payload = base64.b64decode(payload_base64)
 
             audio = await self._resample_audio_in(g711.ulaw_to_pcm(payload))
             if not audio:
-                return None
+                return []
 
-            return InputAudioRawFrame(audio=audio, num_channels=1, sample_rate=self._sample_rate)
+            return [InputAudioRawFrame(audio=audio, num_channels=1, sample_rate=self._sample_rate)]
         elif message.get("event") == "dtmf":
             digit = message.get("dtmf", {}).get("digit")
 
             try:
-                return InputDTMFFrame(KeypadEntry(digit))
+                return [InputDTMFFrame(KeypadEntry(digit))]
             except ValueError:
                 # Handle case where string doesn't match any enum value
-                return None
+                return []
         else:
-            return None
+            return []

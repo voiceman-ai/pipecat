@@ -31,11 +31,16 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.typing import Subprotocol
 
 from pipecat.audio.utils import create_stream_resampler
-from pipecat.frames.frames import LLMFullResponseEndFrame, TTSStoppedFrame
+from pipecat.frames.frames import (
+    LLMFullResponseEndFrame,
+    LLMServiceMetadataFrame,
+    TTSStoppedFrame,
+)
 from pipecat.processors.frame_processor import FrameProcessorSetup
 from pipecat.services.openai.realtime import events as openai_events
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.services.zoom_ai.utils import new_tracking_id, request_headers
+from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.errors import ErrorCategory
 from pipecat.utils.types import NOT_GIVEN, NotGiven, assert_given
 
@@ -400,6 +405,14 @@ class ZoomAIRealtimeLLMService(OpenAIRealtimeLLMService):
     def _is_turn_detection_disabled(self) -> bool:
         # The Voice Agent always detects turns itself.
         return False
+
+    def service_metadata_frame(self) -> LLMServiceMetadataFrame:
+        """Realtime service; Zoom Voice Agent always drives server-side turn detection."""
+        return LLMServiceMetadataFrame(
+            service_name=self.name,
+            is_realtime_service=True,
+            user_turn_strategies=ExternalUserTurnStrategies(),
+        )
 
     async def _connect(self):
         try:

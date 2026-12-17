@@ -55,7 +55,7 @@ _ALL_ENDERS = (
     "।", "॥",                          # Devanagari
     "؟", "؛", "۔",                     # Arabic / Urdu
     "།", "།", "።", "፧",              # Tibetan, Ethiopic
-    "։", "՜", "՞",                     # Armenian
+    "։",                               # Armenian
 )
 _ALL_ENDERS_SET: frozenset[str] = frozenset(_ALL_ENDERS)
 
@@ -63,7 +63,7 @@ _ALL_ENDERS_SET: frozenset[str] = frozenset(_ALL_ENDERS)
 # sentence always ends here — unlike "." (decimals, abbreviations) which needs
 # lookahead disambiguation. Used by the fast-opener path to emit the FIRST chunk of
 # a turn immediately, without waiting for the next token to confirm the boundary.
-_STRONG_ENDERS: frozenset[str] = frozenset(("!", "?", "！", "？", "؟", "՜", "՞"))
+_STRONG_ENDERS: frozenset[str] = frozenset(("!", "?", "！", "？", "؟"))
 
 # Regex: insert a space after a sentence-ending character that is immediately
 # followed by a regular (letter) character, e.g. Hebrew "!מ" → "! מ", ".ל" → ". ל".

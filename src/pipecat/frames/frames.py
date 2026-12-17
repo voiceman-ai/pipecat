@@ -162,6 +162,20 @@ class ControlFrame(Frame):
 #
 
 
+@dataclass
+class InputFrame:
+    """A marker for frames that came in through an input transport."""
+
+    pass
+
+
+@dataclass
+class OutputFrame:
+    """A marker for frames an output transport writes out."""
+
+    pass
+
+
 @deprecated(
     "`UninterruptibleFrame` is deprecated since 1.11.0 and will be removed in 2.0.0. "
     "Use the `interruptible` field with `default=False` instead."
@@ -244,7 +258,7 @@ class FileRawFrame:
 
 
 @dataclass
-class OutputAudioRawFrame(DataFrame, AudioRawFrame):
+class OutputAudioRawFrame(DataFrame, AudioRawFrame, OutputFrame):
     """Audio data frame for output to transport.
 
     A chunk of raw audio that will be played by the output transport. If the
@@ -262,7 +276,7 @@ class OutputAudioRawFrame(DataFrame, AudioRawFrame):
 
 
 @dataclass
-class OutputImageRawFrame(DataFrame, ImageRawFrame):
+class OutputImageRawFrame(DataFrame, ImageRawFrame, OutputFrame):
     """Image data frame for output to transport.
 
     An image that will be shown by the transport. If the transport supports
@@ -327,7 +341,7 @@ class URLImageRawFrame(OutputImageRawFrame):
 
 
 @dataclass
-class SpriteFrame(DataFrame):
+class SpriteFrame(DataFrame, OutputFrame):
     """Animated sprite frame containing multiple images.
 
     An animated sprite that will be shown by the transport if the transport's
@@ -1199,7 +1213,7 @@ class BotBackchannelFrame(TTSSpeakFrame):
 
 
 @dataclass
-class OutputTransportMessageFrame(DataFrame):
+class OutputTransportMessageFrame(DataFrame, OutputFrame):
     """Frame containing transport-specific message data.
 
     Parameters:
@@ -1225,7 +1239,7 @@ class DTMFFrame:
 
 
 @dataclass
-class OutputDTMFFrame(DTMFFrame, DataFrame):
+class OutputDTMFFrame(DTMFFrame, DataFrame, OutputFrame):
     """DTMF keypress output frame for transport queuing.
 
     Parameters:
@@ -1994,7 +2008,7 @@ class STTMuteFrame(SystemFrame):
 
 
 @dataclass
-class InputTransportMessageFrame(SystemFrame):
+class InputTransportMessageFrame(SystemFrame, InputFrame):
     """Frame for transport messages received from external sources.
 
     Parameters:
@@ -2008,7 +2022,7 @@ class InputTransportMessageFrame(SystemFrame):
 
 
 @dataclass
-class OutputTransportMessageUrgentFrame(SystemFrame):
+class OutputTransportMessageUrgentFrame(SystemFrame, OutputFrame):
     """Frame for urgent transport messages that need to be sent immediately.
 
     Parameters:
@@ -2051,7 +2065,7 @@ class UserImageRequestFrame(SystemFrame):
 
 
 @dataclass
-class InputAudioRawFrame(SystemFrame, AudioRawFrame):
+class InputAudioRawFrame(SystemFrame, AudioRawFrame, InputFrame):
     """Raw audio input frame from transport.
 
     A chunk of audio usually coming from an input transport. If the transport
@@ -2069,7 +2083,7 @@ class InputAudioRawFrame(SystemFrame, AudioRawFrame):
 
 
 @dataclass
-class InputImageRawFrame(SystemFrame, ImageRawFrame):
+class InputImageRawFrame(SystemFrame, ImageRawFrame, InputFrame):
     """Raw image input frame from transport.
 
     An image usually coming from an input transport. If the transport
@@ -2083,7 +2097,7 @@ class InputImageRawFrame(SystemFrame, ImageRawFrame):
 
 
 @dataclass
-class InputFileRawFrame(SystemFrame, FileRawFrame):
+class InputFileRawFrame(SystemFrame, FileRawFrame, InputFrame):
     """Raw file input frame.
 
     A file usually coming from RTVI.
@@ -2095,7 +2109,7 @@ class InputFileRawFrame(SystemFrame, FileRawFrame):
 
 
 @dataclass
-class InputTextRawFrame(SystemFrame, TextFrame):
+class InputTextRawFrame(SystemFrame, TextFrame, InputFrame):
     """Raw text input frame from transport.
 
     Text input usually coming from user typing or programmatic text injection
@@ -2198,7 +2212,7 @@ class AssistantImageRawFrame(OutputImageRawFrame):
 
 
 @dataclass
-class InputDTMFFrame(DTMFFrame, SystemFrame):
+class InputDTMFFrame(DTMFFrame, SystemFrame, InputFrame):
     """DTMF keypress input frame from transport.
 
     Parameters:
@@ -2212,7 +2226,7 @@ class InputDTMFFrame(DTMFFrame, SystemFrame):
 
 
 @dataclass
-class OutputDTMFUrgentFrame(DTMFFrame, SystemFrame):
+class OutputDTMFUrgentFrame(DTMFFrame, SystemFrame, OutputFrame):
     """DTMF keypress output frame for immediate sending.
 
     Parameters:
@@ -2687,8 +2701,11 @@ class BotConnectedFrame(SystemFrame):
 class ClientConnectedFrame(SystemFrame):
     """Frame indicating that a client has connected to the transport.
 
-    Pushed downstream by the input transport when a client (participant)
-    connects. Used by observers to measure transport readiness timing.
+    Every transport with a remote or local user pushes it downstream from
+    its input when that user connects, alongside the transport's
+    ``on_client_connected`` event. A transport with several participants
+    pushes it for each one. Local transports push it when their input
+    starts, since the user is present from the beginning.
     """
 
     pass
@@ -3135,9 +3152,13 @@ class VADParamsUpdateFrame(ControlFrame):
 
 @dataclass
 class FilterControlFrame(ControlFrame):
-    """Base control frame for audio filter operations."""
+    """Base control frame for audio filter operations.
 
-    pass
+    A filter setting holds until the next one changes it, so an interruption
+    doesn't drop the frame.
+    """
+
+    interruptible: bool = field(default=False, init=False)
 
 
 @dataclass
@@ -3178,9 +3199,13 @@ class AudioBufferStopRecordingFrame(ControlFrame):
 
 @dataclass
 class MixerControlFrame(ControlFrame):
-    """Base control frame for audio mixer operations."""
+    """Base control frame for audio mixer operations.
 
-    pass
+    The frame takes effect in order with the audio before it, and an
+    interruption doesn't drop it.
+    """
+
+    interruptible: bool = field(default=False, init=False)
 
 
 @dataclass

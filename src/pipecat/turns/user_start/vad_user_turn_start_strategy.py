@@ -107,6 +107,11 @@ class VADUserTurnStartStrategy(BaseUserTurnStartStrategy):
         # Cleared when the bot stops, hence re-armed on the next utterance.
         self._holding_utterance = False
 
+    @property
+    def requires_vad(self) -> bool:
+        """This strategy decides from VAD frames, so it needs VAD."""
+        return True
+
     async def handle_user_turn_started(self):
         """Reset the strategy when a user turn starts.
 

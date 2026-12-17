@@ -557,7 +557,7 @@ class NvidiaOmniLLMService(NvidiaLLMService):
             await super()._push_llm_text(response_text)
 
     async def _finalize_reasoning_state(self, *, flush_buffered_text: bool):
-        """Finalize reasoning state, then flush text held by the transcript split.
+        """Finalize reasoning state; discard buffered transcript on early stream exit.
 
         Args:
             flush_buffered_text: Whether buffered text may still be forwarded.
@@ -565,14 +565,18 @@ class NvidiaOmniLLMService(NvidiaLLMService):
                 cancellation.
         """
         await super()._finalize_reasoning_state(flush_buffered_text=flush_buffered_text)
+        if not flush_buffered_text:
+            self._transcript_extractor = None
+
+    async def _process_context(self, context: LLMContext):
+        """Process a context, flushing the transcript extractor after base stream gates drain."""
+        await super()._process_context(context)
         extractor = self._transcript_extractor
         if extractor is None:
             return
         # The remainder is plain response text, so it must not pass through the
         # extractor again.
         self._transcript_extractor = None
-        if not flush_buffered_text:
-            return
         remainder = extractor.finalize()
         await self._maybe_push_transcript(extractor)
         if remainder:
