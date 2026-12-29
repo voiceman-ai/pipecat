@@ -198,7 +198,7 @@ class SimpleTextAggregator(BaseTextAggregator):
                 and not self._emitted_since_reset
                 and not self._needs_lookahead
                 and char in (",", "،", "؛", ";", "—", "–")
-                and len(self._text) >= 12
+                and 12 <= len(self._text) <= 48
                 # A separator glued to a digit is part of a number, not a
                 # clause break: the thousands comma in "8,500", the dash of a
                 # range ("10–15") or a phone ("050-…"). Splitting there sends

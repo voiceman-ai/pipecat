@@ -19,6 +19,9 @@ from pipecat.frames.frames import (
     FunctionCallCancelFrame,
     FunctionCallResultFrame,
     FunctionCallsStartedFrame,
+    InterruptionFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
     LLMMarkerResponseFrame,
     UserIdleTimeoutUpdateFrame,
     UserStartedSpeakingFrame,
@@ -119,6 +122,7 @@ class UserIdleController(BaseObject):
 
         self._waiting_for_user: bool = False
         self._bot_speaking: bool = False
+        self._llm_responding: bool = False
         self._user_turn_in_progress: bool = False
         # The function calls seen starting and not yet finished, by tool call id.
         self._function_calls_in_progress: set[str] = set()
@@ -208,17 +212,36 @@ class UserIdleController(BaseObject):
             # Interruption case: the frame order is UserStartedSpeaking →
             # BotStoppedSpeaking → (user keeps talking) → UserStoppedSpeaking.
             # Without the user-turn guard the timer would start while the user
-            # is still speaking.
-            if self._user_turn_in_progress:
+            # is still speaking. Likewise, while an LLM stream is still open
+            # after Sentence 1 finished playing (call 19556626 Turn 2), Sentence 2
+            # is still generating — never declare the user idle mid-stream.
+            if self._user_turn_in_progress or self._llm_responding:
                 return
             self._quiet_since = time.monotonic()
             await self._start_after_bot_turn()
+        elif isinstance(frame, LLMFullResponseStartFrame):
+            self._llm_responding = True
+            self._waiting_for_user = False
+            await self._cancel_timer()
+        elif isinstance(frame, LLMFullResponseEndFrame):
+            was_responding = self._llm_responding
+            self._llm_responding = False
+            if was_responding and self._quiet and not self._function_calls_in_progress:
+                # If an earlier sentence already finished speaking before the LLM
+                # stream closed and no further speech is playing right now, arm
+                # the post-bot timer from here (if TTS starts a moment later,
+                # BotStartedSpeakingFrame will cancel it immediately).
+                self._quiet_since = time.monotonic()
+                await self._start_after_bot_turn()
+        elif isinstance(frame, InterruptionFrame):
+            self._llm_responding = False
         elif isinstance(frame, BotStartedSpeakingFrame):
             self._bot_speaking = True
             self._waiting_for_user = False
             self._quiet_since = None
             await self._cancel_timer()
         elif isinstance(frame, UserStartedSpeakingFrame):
+            self._llm_responding = False
             self._waiting_for_user = False
             self._user_turn_in_progress = True
             self._quiet_since = None
@@ -317,8 +340,12 @@ class UserIdleController(BaseObject):
 
     @property
     def _quiet(self) -> bool:
-        """Whether nobody is speaking: no bot speech and no open user turn."""
-        return not self._bot_speaking and not self._user_turn_in_progress
+        """Whether nobody is speaking: no bot speech, no active LLM stream, and no open user turn."""
+        return (
+            not self._bot_speaking
+            and not self._llm_responding
+            and not self._user_turn_in_progress
+        )
 
     async def _start_timer(self):
         """Start the timer for the kind of silence this is.

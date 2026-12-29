@@ -1006,8 +1006,17 @@ class LLMUserAggregator(LLMContextAggregator):
             self._params.vad_analyzer is None and user_turn_strategies.requires_vad
         )
         self._vad_active = True
+        self._suppress_turn_tracking: Callable[[], bool] | None = None
         if self._params.vad_analyzer:
             self._vad_controller = self._create_vad_controller(self._params.vad_analyzer)
+
+    def set_turn_tracking_suppressed_predicate(
+        self, predicate: Callable[[], bool] | None
+    ) -> None:
+        """Optional predicate allowing an upstream gate (such as ``ConferenceGate``)
+        to suppress VAD, user-turn, and user-idle tracking while still letting raw
+        audio frames pass downstream to ``AudioBufferProcessor`` for recording."""
+        self._suppress_turn_tracking = predicate
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the aggregator.
@@ -1130,6 +1139,9 @@ class LLMUserAggregator(LLMContextAggregator):
                 await self.push_frame(frame, direction)
         else:
             await self.push_frame(frame, direction)
+
+        if self._suppress_turn_tracking is not None and self._suppress_turn_tracking():
+            return
 
         if self._vad_controller and self._vad_active:
             await self._vad_controller.process_frame(frame)

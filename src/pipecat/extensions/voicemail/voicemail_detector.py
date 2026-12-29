@@ -22,6 +22,7 @@ from collections.abc import Callable
 from loguru import logger
 
 from pipecat.frames.frames import (
+    BotStoppedSpeakingFrame,
     EndFrame,
     Frame,
     InterimTranscriptionFrame,
@@ -530,6 +531,30 @@ class ClassificationProcessor(FrameProcessor):
             # This can happen if the LLM is interrupted before completing the response
             logger.debug(f"{self}: No classification found: '{full_response}'")
 
+    async def resolve_unbacked_conversation(self, heard: str) -> None:
+        """Immediately settle CONVERSATION when ``voicemail_evidence`` finds no
+        recorded-system cue in the first-turn transcript, bypassing the
+        classifier LLM round-trip while producing the exact same verdict
+        ``backed_verdict`` would enforce."""
+        if self._decision_made:
+            return
+        self.decision = {
+            "verdict": "conversation",
+            "overruled": False,
+            "heard": heard,
+            "at_s": (
+                round(time.monotonic() - self._started_at, 2)
+                if self._started_at is not None
+                else None
+            ),
+            "fast_path": True,
+        }
+        self._decision_made = True
+        logger.info(f"{self}: CONVERSATION fast-pathed (no recorded-system cue in {heard!r})")
+        await self._gate_notifier.notify()
+        await self._conversation_notifier.notify()
+        await self._call_event_handler("on_conversation_detected")
+
     def _heard_text(self) -> str:
         """Every user message in the classifier's context, joined.
 
@@ -551,6 +576,50 @@ class ClassificationProcessor(FrameProcessor):
                     if isinstance(part, dict) and part.get("type") == "text"
                 )
         return " ".join(p.strip() for p in parts if p and p.strip())
+
+
+class _EvidencePreLLMGate(FrameProcessor):
+    """Short-circuits the classifier LLM when ``voicemail_evidence`` already
+    proves the first turn cannot end as VOICEMAIL.
+
+    ``backed_verdict`` turns every VOICEMAIL verdict into CONVERSATION when
+    ``voicemail_evidence(heard)`` is False. Checking ``voicemail_evidence``
+    before dispatching ``LLMContextFrame`` to ``_classifier_llm`` opens
+    ``LLMGate`` and ``TTSGate`` immediately on ordinary human replies (0 ms vs
+    3–6 s under GPU load) and avoids a second concurrent LLM request on Turn 1.
+    If ``voicemail_evidence`` is None, returns True, or raises an exception,
+    the frame continues to ``_classifier_llm`` unchanged.
+    """
+
+    def __init__(
+        self,
+        *,
+        classification_processor: ClassificationProcessor,
+        voicemail_evidence: Callable[[str], bool] | None,
+    ):
+        super().__init__()
+        self._classification_processor = classification_processor
+        self._voicemail_evidence = voicemail_evidence
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if (
+            direction == FrameDirection.DOWNSTREAM
+            and isinstance(frame, LLMContextFrame)
+            and self._voicemail_evidence is not None
+            and not self._classification_processor._decision_made
+        ):
+            heard = self._classification_processor._heard_text()
+            if heard:
+                try:
+                    has_cue = bool(self._voicemail_evidence(heard))
+                except Exception as e:  # noqa: BLE001 — fall back to the LLM on check error
+                    logger.warning(f"voicemail evidence pre-check failed ({e})")
+                    has_cue = True
+                if not has_cue:
+                    await self._classification_processor.resolve_unbacked_conversation(heard)
+                    return
+        await self.push_frame(frame, direction)
 
 
 class TTSGate(FrameProcessor):
@@ -948,6 +1017,10 @@ DECISION RULES:
             context=self._context,
             voicemail_evidence=voicemail_evidence,
         )
+        self._evidence_pre_llm_gate = _EvidencePreLLMGate(
+            classification_processor=self._classification_processor,
+            voicemail_evidence=voicemail_evidence,
+        )
         self._voicemail_gate = TTSGate(self._conversation_notifier, self._voicemail_notifier)
         self._llm_gate = LLMGate(self._conversation_notifier, self._voicemail_notifier)
 
@@ -967,6 +1040,7 @@ DECISION RULES:
         classification_pipeline.extend(
             [
                 self._context_aggregator.user(),
+                self._evidence_pre_llm_gate,
                 self._classifier_llm,
                 self._classification_processor,
                 self._context_aggregator.assistant(),
@@ -1119,15 +1193,28 @@ class FirstTurnSpeechMonitor(FrameProcessor):
             # might be muted till first Bot Stopped Speaking
             self._schedule_timer()
         elif not self._triggered and self._is_first_turn:
-            if isinstance(frame, UserStoppedSpeakingFrame):
+            if isinstance(frame, (BotStoppedSpeakingFrame, TTSStoppedFrame)):
+                # The bot's own opening greeting is not continuous caller speech:
+                # re-anchor the first-turn speech timer once the opening ends if
+                # no caller transcript has accumulated yet.
+                if not self._get_best_transcript():
+                    self._schedule_timer()
+            elif isinstance(frame, UserStartedSpeakingFrame):
+                if not self._get_best_transcript():
+                    self._schedule_timer()
+            elif isinstance(frame, UserStoppedSpeakingFrame):
                 self._cancel_timer()
                 self._is_first_turn = False
 
             elif isinstance(frame, TranscriptionFrame):
+                if not self._final_transcripts and not self._latest_interim:
+                    self._schedule_timer()
                 self._final_transcripts.append(frame.text)
                 self._latest_interim = ""
 
             elif isinstance(frame, InterimTranscriptionFrame):
+                if not self._final_transcripts and not self._latest_interim:
+                    self._schedule_timer()
                 self._latest_interim = frame.text
 
         await self.push_frame(frame, direction)

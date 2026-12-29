@@ -1071,6 +1071,18 @@ class BaseOutputTransport(FrameProcessor):
 
         async def _resample(self, frame: OutputAudioRawFrame) -> bytes:
             """Resample the frame's audio to the output sample rate."""
+            tail = b""
+            if self._resampler is not None:
+                inner = getattr(self._resampler, "_resampler", None)
+                prev_in = getattr(inner, "in_rate", None)
+                prev_out = getattr(inner, "out_rate", None)
+                if (
+                    prev_in is not None
+                    and frame.sample_rate != self._sample_rate
+                    and (prev_in != frame.sample_rate or prev_out != self._sample_rate)
+                ):
+                    tail = await self._resampler.flush()
+                    self._resampler = None
             if not self._resampler:
                 destination = f" [{self._destination}]" if self._destination else ""
                 logger.debug(
@@ -1078,6 +1090,10 @@ class BaseOutputTransport(FrameProcessor):
                     f"{frame.sample_rate} Hz to {self._sample_rate} Hz"
                 )
                 self._resampler = create_stream_resampler()
+            if tail:
+                return tail + await self._resampler.resample(
+                    frame.audio, frame.sample_rate, self._sample_rate
+                )
             return await self._resampler.resample(frame.audio, frame.sample_rate, self._sample_rate)
 
         @property
