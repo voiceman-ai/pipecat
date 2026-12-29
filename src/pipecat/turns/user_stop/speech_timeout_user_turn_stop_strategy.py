@@ -202,14 +202,18 @@ class SpeechTimeoutUserTurnStopStrategy(BaseUserTurnStopStrategy):
             # An interim means more transcription is still on the way, so an
             # earlier finalized transcript no longer covers all of the user's
             # speech.
-            # Without this, a transcript finalized during a pause too short for
-            # VAD to report a stop (and thus a new start, which is what normally
-            # clears the flag) would leave the flag stale and skip the STT
-            # safety net at the next VAD stop while the tail of the utterance is
-            # still in flight. This can happen when the STT endpointer finalizes
-            # on silences shorter than the VAD stop_secs — e.g. an aggressive
-            # STT endpoint or a manually raised stop_secs.
             self._transcript_finalized = False
+            # In VAD-less fallback mode (call 19556626 Turn 1: «כן.» + 630ms
+            # pause + «שוב, מאיפה את?»), an active fallback speech timer from
+            # clause 1 must restart while clause 2 is actively streaming
+            # non-empty interims so we do not cut mid-thought.
+            if (
+                not self._vad_user_speaking
+                and not self._vad_stopped
+                and self._user_speech_timeout_task is not None
+                and (frame.text or "").strip()
+            ):
+                await self._restart_user_speech_timer()
 
     async def _handle_vad_user_started_speaking(self, _: VADUserStartedSpeakingFrame):
         """Handle when the VAD indicates the user is speaking."""
