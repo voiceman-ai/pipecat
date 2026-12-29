@@ -65,6 +65,8 @@ def language_to_xai_language(language: Language) -> str:
         Language.ES_ES: "es-ES",
         Language.ES_MX: "es-MX",
         Language.FR: "fr",
+        Language.HE: "he",
+        Language.HE_IL: "he",
         Language.HI: "hi",
         Language.ID: "id",
         Language.IT: "it",
@@ -460,8 +462,8 @@ class XAITTSService(WebsocketTTSService):
 
         await self._connect_websocket()
 
-        if self._websocket and not self._receive_task:
-            self._receive_task = self.create_task(self._receive_task_handler(self._report_error))
+        if self._websocket:
+            self._start_receive_task()
 
     async def _disconnect(self):
         await super()._disconnect()
@@ -650,9 +652,6 @@ class XAITTSService(WebsocketTTSService):
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
         """Generate TTS audio from text using xAI's streaming WebSocket API."""
         try:
-            if not self._websocket or self._websocket.state is State.CLOSED:
-                await self._connect()
-
             try:
                 await self._get_websocket().send(json.dumps({"type": "text.delta", "delta": text}))
                 await self.start_tts_usage_metrics(text)
