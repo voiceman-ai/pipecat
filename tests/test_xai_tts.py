@@ -33,8 +33,10 @@ from pipecat.services.xai.tts import (
     XAITTSService,
     XAITTSSettings,
     XAIWebsocketTTSSettings,
+    language_to_xai_language,
 )
 from pipecat.tests.utils import run_test
+from pipecat.transcriptions.language import Language
 
 
 @pytest.mark.asyncio
@@ -525,6 +527,12 @@ async def test_xai_websocket_word_timestamps_from_audioless_delta():
     joined = "".join(frame.text for frame in down_frames if isinstance(frame, TTSTextFrame))
     assert "Hi" in joined
     assert "there" in joined
+
+
+def test_language_to_xai_language_hebrew():
+    """Hebrew enums should resolve cleanly to xAI's 'he' code."""
+    assert language_to_xai_language(Language.HE) == "he"
+    assert language_to_xai_language(Language.HE_IL) == "he"
 
 
 # Small helper imported lazily to avoid circular import in fixture-lite tests.

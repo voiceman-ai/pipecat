@@ -11,6 +11,7 @@ import base64
 import json
 import re
 import time
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -35,6 +36,7 @@ from pipecat.services.assemblyai.tts import AssemblyAITTSService
 from pipecat.services.tts_service import TextAggregationMode
 from pipecat.tests.utils import SleepFrame, run_test
 from pipecat.transcriptions.language import Language
+from tests.websocket_service_helpers import FakeClock, ModuleAsyncio, ServiceRun, wait_until
 
 # 80 ms of 24 kHz 16-bit mono audio per Audio frame, two frames per request.
 AUDIO_CHUNK = b"\x01\x02" * 1920
@@ -320,6 +322,7 @@ def _server(
     configuration: dict | None = None,
     expires_in: float = 3600,
     split_words=str.split,
+    drop_after_flush: int = 0,
 ):
     """Build a fake server following the documented Streaming TTS protocol.
 
@@ -332,7 +335,8 @@ def _server(
     every session with it in place of Begin. ``configuration`` adds keys to
     Begin's configuration, and ``expires_in`` sets the first session's
     expires_at; later sessions last an hour. ``split_words`` splits a request's
-    text into the units WordBoundaries lists.
+    text into the units WordBoundaries lists. The first ``drop_after_flush``
+    sessions are dropped once they have answered a Flush.
     """
 
     async def handler(ws):
@@ -420,6 +424,9 @@ def _server(
                     session_ms += duration
                     flush_id += 1
                     buffer = ""
+                    if captured["connections"] <= drop_after_flush:
+                        await ws.close(1011, "dropped")
+                        return
                 elif msg["type"] == "Cancel":
                     await ws.send(json.dumps({"type": "Cancelled", "audio_duration_seconds": 0.08}))
                     flush_id += 1
@@ -813,6 +820,39 @@ async def test_reconnect_waits_for_retry_after_seconds():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reconnect_on_error, drops",
+    # Three sessions in a row that drop right away make the receive loop give up.
+    [(False, 1), (True, 3)],
+)
+async def test_text_is_spoken_after_the_receive_loop_ended(reconnect_on_error, drops):
+    """A session opened after the receive loop ended counts its flushes from 0."""
+    captured: dict = {"messages": []}
+    async with serve(_server(captured, drop_after_flush=drops), "127.0.0.1", 0) as server:
+        service = _service(server, reconnect_on_error=reconnect_on_error)
+        async with ServiceRun(service).running() as run:
+
+            def audio_count():
+                return len(run.downstream.of_type(TTSAudioRawFrame))
+
+            for drop in range(1, drops + 1):
+                await run.worker.queue_frame(TTSSpeakFrame(text="Dropped after this."))
+                await wait_until(lambda drop=drop: audio_count() >= 2 * drop, "the audio")
+                if drop < drops:
+                    await wait_until(
+                        lambda drop=drop: captured["connections"] > drop, "a reconnect"
+                    )
+                await run.worker.queue_frame(BotStoppedSpeakingFrame())
+            await run.wait_errors(1)
+            await service.set_usable(True)
+
+            await run.worker.queue_frame(TTSSpeakFrame(text="Spoken again."))
+            await wait_until(lambda: audio_count() == 2 * drops + 2, "the last audio")
+
+    assert captured["connections"] == drops + 1
+
+
+@pytest.mark.asyncio
 async def test_begin_limits_size_generate_messages():
     """Generate texts are split at the limit Begin reports and joined as sent."""
     captured: dict = {"messages": []}
@@ -834,14 +874,26 @@ async def test_begin_limits_size_generate_messages():
 
 
 @pytest.mark.asyncio
-async def test_idle_session_is_kept_alive(monkeypatch):
-    """An idle session sends KeepAlive, since the server closes sessions that go quiet."""
-    monkeypatch.setattr(assemblyai_tts, "_KEEPALIVE_INTERVAL_S", 0.1)
+async def test_idle_session_is_kept_alive():
+    """An idle session sends KeepAlive every 30 seconds, since the server closes
+    sessions that go quiet."""
     captured: dict = {"messages": []}
-    async with serve(_server(captured), "127.0.0.1", 0) as server:
-        await run_test(_service(server), frames_to_send=[SleepFrame(sleep=0.35)])
+    # The keepalive loop of the TTS base class keeps time on the clock.
+    clock = FakeClock()
+    with patch("pipecat.services.tts_service.asyncio", ModuleAsyncio(clock)):
+        async with serve(_server(captured), "127.0.0.1", 0) as server:
+            async with ServiceRun(_service(server)).running():
+                for count in (1, 2):
+                    timer = await clock.wait_for("sleep")
+                    assert timer.delay == 30.0
+                    assert _sent(captured, "KeepAlive") == [{"type": "KeepAlive"}] * (count - 1)
+                    clock.advance(30.0)
+                    await wait_until(
+                        lambda count=count: len(_sent(captured, "KeepAlive")) == count,
+                        f"{count} KeepAlives",
+                    )
 
-    assert len(_sent(captured, "KeepAlive")) >= 2
+    assert captured["messages"] == [{"type": "KeepAlive"}] * 2
 
 
 @pytest.mark.asyncio
